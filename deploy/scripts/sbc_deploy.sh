@@ -1039,11 +1039,15 @@ cmd_ssh() {
   target="${DEPLOY_USER}@${host}"
 
   echo "==> ssh $target (deploy key: $PRIV)" >&2
-  exec ssh -i "$PRIV" \
-    -o IdentitiesOnly=yes \
-    -o StrictHostKeyChecking=accept-new \
-    "$target" \
-    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  # A key fetched from a secret_tool lives in $SECRET_TMPDIR, shredded by the EXIT
+  # trap; exec would replace this shell and skip the trap, leaving the key on disk.
+  # Run ssh as a child in that case and propagate its exit status.
+  local ssh_cmd=(ssh -i "$PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+                 "$target" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
+  if [[ -n "${SECRET_TMPDIR:-}" ]]; then
+    local rc=0; "${ssh_cmd[@]}" || rc=$?; exit "$rc"
+  fi
+  exec "${ssh_cmd[@]}"
 }
 
 # ---------------------------------------------------------------------------
