@@ -469,6 +469,7 @@ parse_common_flags() {
       --hostname)     HOSTNAME_ATTR="$2"; shift 2 ;;
       --nixos-attr)   NIXOS_ATTR="$2"; shift 2 ;;
       --detect-cmd)   export SBC_DETECT_CMD="$2"; shift 2 ;;  # update: remote probe echoing SBC_* caps
+      --running-caps-cmd) export SBC_RUNNING_CAPS_CMD="$2"; shift 2 ;;  # deploy/update: infer a legacy system's SBC_* build flags
       --framework-subdir) FRAMEWORK_SUBDIR="$2"; shift 2 ;;
       --secrets-dir)  SECRETS_DIR_OVERRIDE="$2"; shift 2 ;;
       --authkey-file) TS_AUTHKEY_FILE="$2"; shift 2 ;;  # seed_tailscale: path to the tailscale auth key
@@ -712,6 +713,202 @@ flash_image() {
 }
 
 # ---------------------------------------------------------------------------
+# Build profile — round-tripping the build-affecting SBC_* capability flags.
+#
+# A consumer's flake reads capability knobs from the environment at (impure)
+# eval, e.g. SBC_AP_DONGLE=1. Those values used to live only in the operator's
+# shell: `update` restored just what someone had hand-written into
+# /var/lib/sbc/profile, so a board deployed with a flag the profile lacked was
+# silently rebuilt WITHOUT it on the next `update`. Three pieces close that:
+#
+#   1. RECORD. The consumer's config bakes the flags it was evaluated with into
+#      the closure as /etc/sbc/build-profile (KEY=VALUE SBC_* lines, normalized
+#      so that exporting them reproduces the build — e.g. "0", not ""). The
+#      running system therefore always says what it was built with, from
+#      image_sd, deploy_live or update alike. After every successful switch the
+#      deploy also merges that record into /var/lib/sbc/profile, so the committed
+#      profile tracks the board (other lines in it are kept).
+#   2. RESTORE. `update` takes each flag from (highest first): the operator's
+#      environment > the committed profile > the running system's record. A board
+#      deployed before the record existed has none; the consumer may supply
+#      `running_caps_cmd`, a remote probe that infers the flags from the running
+#      config (printed as the same KEY=VALUE lines). A flag only the running system
+#      knows is adopted — loudly when it was inferred. The committed profile and
+#      the running system disagreeing (with no operator override) is REFUSED: one
+#      of them is stale, and only the operator knows which.
+#   3. GUARD. After the build and BEFORE the copy/switch, the new closure's record
+#      is compared with the running system's. A flag that would change, and that
+#      the operator did not set explicitly in the environment, aborts the deploy —
+#      in deploy_live too, where every flag comes from the operator's env. Flags
+#      only one side knows are ignored (a consumer may add or retire flags).
+# Escape hatch for a deliberate re-commission without exporting each flag:
+# SBC_SKIP_PROFILE_CHECK=1.
+# ---------------------------------------------------------------------------
+BUILD_PROFILE_PATH="/etc/sbc/build-profile"   # in the closure: $toplevel/etc/sbc/build-profile
+COMMITTED_PROFILE_PATH="/var/lib/sbc/profile"
+
+# SBC_* names the OPERATOR exported, snapshotted at dispatch (before this script
+# exports anything of its own). Space-separated with leading/trailing spaces.
+OPERATOR_SBC_KEYS=" "
+
+# Normalize profile text: keep only well-formed `SBC_NAME=value` lines (CR and
+# surrounding whitespace stripped), last assignment of a key wins.
+profile_normalize() {
+  printf '%s\n' "$1" | tr -d '\r' \
+    | sed -n 's/^[[:space:]]*\(SBC_[A-Za-z0-9_]*\)=\(.*\)$/\1=\2/p' \
+    | sed 's/[[:space:]]*$//' \
+    | awk -F= '{ if (!($1 in v)) o[n++] = $1; v[$1] = substr($0, length($1) + 2) }
+               END { for (i = 0; i < n; i++) print o[i] "=" v[o[i]] }'
+}
+
+# profile_keys <text>: the SBC_* keys, in first-seen order.
+profile_keys() { profile_normalize "$1" | sed 's/=.*//'; }
+
+# profile_get <text> <key>: print the value; return 1 when the key is absent.
+profile_get() {
+  local line
+  while IFS= read -r line; do
+    [[ "$line" == "$2="* ]] && { printf '%s' "${line#*=}"; return 0; }
+  done < <(profile_normalize "$1")
+  return 1
+}
+
+# profile_merge <base> <overlay>: base with each overlay key replaced in place or
+# appended. Non-SBC lines of base (comments) are dropped; order is preserved.
+profile_merge() {
+  local base overlay k v out=""
+  base="$(profile_normalize "$1")"; overlay="$(profile_normalize "$2")"
+  while IFS= read -r k; do
+    [[ -n "$k" ]] || continue
+    if v="$(profile_get "$overlay" "$k")"; then out+="$k=$v"$'\n'
+    else out+="$k=$(profile_get "$base" "$k")"$'\n'; fi
+  done < <(profile_keys "$base")
+  while IFS= read -r k; do
+    [[ -n "$k" ]] || continue
+    profile_get "$base" "$k" >/dev/null || out+="$k=$(profile_get "$overlay" "$k")"$'\n'
+  done < <(profile_keys "$overlay")
+  printf '%s' "$out"
+}
+
+operator_set() { [[ "$OPERATOR_SBC_KEYS" == *" $1 "* ]]; }
+
+# plan_caps <committed> <running> <running_src>: decide each capability flag for
+# `update`. running_src is "record" (the running closure's build-profile), "probe"
+# (inferred by running_caps_cmd) or "none". Pure; prints one action per line:
+#   SET <key> <value> <from>          export it (from = committed|record|probe)
+#   OVERRIDE <key> <operator> <other> operator env wins (other = the value it replaces, or "")
+#   CONFLICT <key> <committed> <running>  refuse unless SBC_SKIP_PROFILE_CHECK=1
+plan_caps() {
+  local committed="$1" running="$2" src="$3" k c r keys
+  keys="$( { profile_keys "$committed"; profile_keys "$running"; } | awk '!seen[$0]++')"
+  while IFS= read -r k; do
+    [[ -n "$k" ]] || continue
+    local has_c=0 has_r=0; c=""; r=""
+    c="$(profile_get "$committed" "$k")" && has_c=1
+    r="$(profile_get "$running" "$k")" && has_r=1
+    if operator_set "$k"; then
+      if (( has_r )); then echo "OVERRIDE $k ${!k} $r"; else echo "OVERRIDE $k ${!k} $c"; fi
+    elif (( has_c && has_r )) && [[ "$c" != "$r" ]]; then
+      echo "CONFLICT $k $c $r"
+    elif (( has_c )); then
+      echo "SET $k $c committed"
+    else
+      echo "SET $k $r $src"
+    fi
+  done <<< "$keys"
+}
+
+# diff_build_profiles <running> <new>: the pre-switch guard. Pure; for each key
+# BOTH records carry whose value differs, prints
+#   CHANGE <key> <old> <new>   the operator set it explicitly — a deliberate change
+#   BLOCK <key> <old> <new>    nobody asked for it — refuse
+diff_build_profiles() {
+  local old="$1" new="$2" k o n
+  while IFS= read -r k; do
+    [[ -n "$k" ]] || continue
+    o="$(profile_get "$old" "$k")" || continue
+    n="$(profile_get "$new" "$k")" || continue
+    [[ "$o" == "$n" ]] && continue
+    if operator_set "$k"; then echo "CHANGE $k $o $n"; else echo "BLOCK $k $o $n"; fi
+  done < <(profile_keys "$old")
+}
+
+# Read what the RUNNING system was built with, once per run: its closure's
+# build-profile record, else the consumer's inference probe. Sets RUNNING_CAPS
+# (normalized text) and RUNNING_CAPS_SRC (record|probe|none).
+RUNNING_CAPS=""
+RUNNING_CAPS_SRC=""
+fetch_running_caps() {
+  local target="$1" ssh_opts="$2" out
+  [[ -n "$RUNNING_CAPS_SRC" ]] && return 0
+  # shellcheck disable=SC2086
+  out="$(ssh $ssh_opts "$target" "cat $BUILD_PROFILE_PATH 2>/dev/null" || true)"
+  out="$(profile_normalize "$out")"
+  if [[ -n "$out" ]]; then
+    RUNNING_CAPS="$out"; RUNNING_CAPS_SRC="record"
+    echo "==> Running system's build profile ($BUILD_PROFILE_PATH): $(tr '\n' ' ' <<< "$out")"
+    return 0
+  fi
+  if [[ -n "${SBC_RUNNING_CAPS_CMD:-}" ]]; then
+    # shellcheck disable=SC2086
+    out="$(ssh $ssh_opts "$target" "$SBC_RUNNING_CAPS_CMD" 2>/dev/null || true)"
+    out="$(profile_normalize "$out")"
+    if [[ -n "$out" ]]; then
+      RUNNING_CAPS="$out"; RUNNING_CAPS_SRC="probe"
+      echo "==> Running system predates $BUILD_PROFILE_PATH; inferred its flags from its config: $(tr '\n' ' ' <<< "$out")"
+      return 0
+    fi
+  fi
+  RUNNING_CAPS=""; RUNNING_CAPS_SRC="none"
+  echo "==> Running system records no build profile ($BUILD_PROFILE_PATH) and none could be inferred; capability flags are not checked against it." >&2
+}
+
+# Pre-switch guard: compare the freshly built closure's record with the running
+# system's. Dies on any flag change the operator did not ask for.
+check_build_profile_change() {
+  local toplevel="$1" new_profile="$2" line act k o n blocked=""
+  [[ -n "$new_profile" ]] || {
+    echo "==> The new closure records no build profile ($BUILD_PROFILE_PATH); capability flags not checked." >&2
+    return 0
+  }
+  [[ "$RUNNING_CAPS_SRC" == "none" || -z "$RUNNING_CAPS" ]] && return 0
+  while IFS=' ' read -r act k o n; do
+    [[ -n "$act" ]] || continue
+    if [[ "$act" == CHANGE ]]; then
+      echo "==> Capability $k: $o -> $n (explicit operator override)" >&2
+    else
+      blocked+="    $k: running=$o  new build=$n"$'\n'
+    fi
+  done < <(diff_build_profiles "$RUNNING_CAPS" "$new_profile")
+  [[ -z "$blocked" ]] && { echo "==> Build profile check: the new closure keeps the running system's capability flags."; return 0; }
+  if [[ "${SBC_SKIP_PROFILE_CHECK:-0}" == 1 ]]; then
+    echo "==> WARNING: SBC_SKIP_PROFILE_CHECK=1 — switching despite capability changes nobody exported:" >&2
+    printf '%s' "$blocked" >&2
+    return 0
+  fi
+  printf '%s' "$blocked" >&2
+  die "REFUSING to switch $DEPLOY_HOST: the new build ($toplevel) changes the capability flag(s) above from what the running system was built with ($RUNNING_CAPS_SRC), and none was set explicitly. To keep them, re-run with each one exported at its running value (e.g. $(diff_build_profiles "$RUNNING_CAPS" "$new_profile" | awk '{printf "%s=%s ", $2, $3}')); to change one deliberately, export the new value. Nothing was copied or activated."
+}
+
+# After a successful switch: merge the new closure's record into the committed
+# profile, so the board's /var/lib/sbc/profile always matches what it runs.
+commit_build_profile() {
+  local target="$1" ssh_opts="$2" new_profile="$3" cur merged
+  [[ -n "$new_profile" ]] || return 0
+  # shellcheck disable=SC2086
+  cur="$(ssh $ssh_opts "$target" "cat $COMMITTED_PROFILE_PATH 2>/dev/null" || true)"
+  merged="$(profile_merge "$cur" "$new_profile")"
+  [[ "$(profile_normalize "$cur")" == "$(profile_normalize "$merged")" ]] && return 0
+  # shellcheck disable=SC2086
+  if printf '%s\n' "$merged" | ssh $ssh_opts "$target" \
+      "mkdir -p ${COMMITTED_PROFILE_PATH%/*} && cat > $COMMITTED_PROFILE_PATH.tmp && mv $COMMITTED_PROFILE_PATH.tmp $COMMITTED_PROFILE_PATH"; then
+    echo "==> Recorded the build profile to $COMMITTED_PROFILE_PATH: $(tr '\n' ' ' <<< "$merged")"
+  else
+    echo "==> WARNING: could not update $COMMITTED_PROFILE_PATH on $DEPLOY_HOST (the switch itself succeeded)." >&2
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # deploy — in-place upgrade of a running board. Rather than run nixos-rebuild
 # (a Linux tool that's awkward on macOS), do the three steps it does with
 # darwin-native tooling: build the system closure with `nix build` (dispatched
@@ -818,6 +1015,10 @@ cmd_deploy() {
     fi
   fi
 
+  # What the running system was built with (capability flags) — for the
+  # pre-switch guard below. `update` already fetched it; this is a no-op then.
+  fetch_running_caps "$target" "$ssh_opts"
+
   prepare_backend "path:${flake_dir}#nixosConfigurations.${attr}.config.system.build.toplevel"
 
   # 1. Build the system closure (aarch64-linux; goes to the linux builder).
@@ -834,6 +1035,12 @@ cmd_deploy() {
   echo "==> Built $toplevel"
   maybe_push_cache "$toplevel"
 
+  # Capability guard: refuse a closure whose recorded flags differ from the
+  # running system's unless the operator exported the change (see "Build profile").
+  local new_profile
+  new_profile="$(profile_normalize "$(cat "$toplevel$BUILD_PROFILE_PATH" 2>/dev/null || true)")"
+  check_build_profile_change "$toplevel" "$new_profile"
+
   # 2. Copy the closure to the board (root is a trusted user there).
   echo "==> Copying closure to $target"
   # --substitute-on-destination lets a board that has its own binary-cache
@@ -844,9 +1051,18 @@ cmd_deploy() {
 
   # 3. Register it as the current system generation and activate it.
   echo "==> Activating on $target (switch-to-configuration switch)"
+  local rc=0 now
   # shellcheck disable=SC2086
   ssh $ssh_opts "$target" \
-    "nix-env -p /nix/var/nix/profiles/system --set '$toplevel' && '$toplevel/bin/switch-to-configuration' switch"
+    "nix-env -p /nix/var/nix/profiles/system --set '$toplevel' && '$toplevel/bin/switch-to-configuration' switch" \
+    || rc=$?
+  # Record the flags once the board runs the new closure — also when switch-to-
+  # configuration returned nonzero over an unrelated failed unit (the system
+  # still switched), so the committed profile never lags what the board runs.
+  # shellcheck disable=SC2086
+  now="$(ssh $ssh_opts "$target" 'readlink -f /run/current-system' 2>/dev/null || true)"
+  [[ "$now" == "$toplevel" ]] && commit_build_profile "$target" "$ssh_opts" "$new_profile"
+  (( rc == 0 )) || die "switch-to-configuration on $DEPLOY_HOST exited $rc (see above)."
   echo "==> Switch complete on $DEPLOY_HOST."
 }
 
@@ -980,23 +1196,41 @@ cmd_update() {
     echo "==> Board (pinned by operator): SBC_BOARD=$SBC_BOARD"
   fi
 
-  # 2. Capabilities from the committed profile. Export each SBC_* KEY=VALUE unless
-  #    the operator already set it in the environment (an explicit re-commission).
-  local profile
+  # 2. Capabilities: operator env > committed profile > what the running system
+  #    was built with (its closure's build-profile record, else the consumer's
+  #    running_caps_cmd inference). See "Build profile" above.
+  local committed act k v from conflicts=""
   # shellcheck disable=SC2086
-  profile="$(ssh $ssh_opts "$target" 'cat /var/lib/sbc/profile 2>/dev/null' || true)"
-  if [[ -n "$profile" ]]; then
-    while IFS='=' read -r k v; do
-      [[ "$k" == SBC_* ]] || continue
-      if [[ -n "${!k+x}" ]]; then
-        echo "==> Capability $k: operator override ('${!k}') wins over committed ('$v')"
-      else
+  committed="$(ssh $ssh_opts "$target" "cat $COMMITTED_PROFILE_PATH 2>/dev/null" || true)"
+  [[ -n "$(profile_normalize "$committed")" ]] \
+    || echo "==> No committed profile on $DEPLOY_HOST ($COMMITTED_PROFILE_PATH)." >&2
+  fetch_running_caps "$target" "$ssh_opts"
+  while IFS=' ' read -r act k v from; do
+    case "$act" in
+      OVERRIDE)
+        echo "==> Capability $k: operator override ('${!k}') wins${from:+ over '$from'}" ;;
+      SET)
         export "$k=$v"
-        echo "==> Capability $k=$v (from committed profile)"
-      fi
-    done <<< "$profile"
-  else
-    echo "==> No committed profile on $DEPLOY_HOST (/var/lib/sbc/profile); deploying with defaults. Commission it to pin capabilities." >&2
+        case "$from" in
+          committed) echo "==> Capability $k=$v (from committed profile)" ;;
+          record)    echo "==> Capability $k=$v (from the running system's build profile)" ;;
+          probe)
+            echo "==> WARNING: capability $k=$v is NOT in $COMMITTED_PROFILE_PATH, but the running system was built with it (inferred from its config). Keeping it — without this, update would have silently dropped it. It is recorded on this switch." >&2 ;;
+        esac ;;
+      CONFLICT)
+        conflicts+="    $k: committed profile=$v  running system=$from"$'\n' ;;
+    esac
+  done < <(plan_caps "$committed" "$RUNNING_CAPS" "$RUNNING_CAPS_SRC")
+  if [[ -n "$conflicts" ]]; then
+    printf '%s' "$conflicts" >&2
+    if [[ "${SBC_SKIP_PROFILE_CHECK:-0}" == 1 ]]; then
+      echo "==> WARNING: SBC_SKIP_PROFILE_CHECK=1 — using the committed profile's values above." >&2
+      while IFS=' ' read -r act k v from; do
+        [[ "$act" == CONFLICT ]] && export "$k=$v"
+      done < <(plan_caps "$committed" "$RUNNING_CAPS" "$RUNNING_CAPS_SRC")
+    else
+      die "REFUSING to update $DEPLOY_HOST: its committed profile ($COMMITTED_PROFILE_PATH) and the running system ($RUNNING_CAPS_SRC) disagree on the capability flag(s) above, so one of them is stale. Export the value you want for each (e.g. KEY=<value> bazel run …update -- $DEPLOY_HOST); it is recorded on the switch."
+    fi
   fi
 
   # 3. Hybrid detect-warn: probe the hardware for capabilities and warn on drift
@@ -1135,7 +1369,15 @@ cmd_cache() {
   exec nix run ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "path:${cflake}#cache"
 }
 
+# Unit tests source this file for its functions only (deploy/tests).
+[[ "${SBC_DEPLOY_SOURCE_ONLY:-0}" == 1 ]] && return 0
+
 # --- dispatch ---------------------------------------------------------------
+# Snapshot the SBC_* flags the OPERATOR exported before anything below (or the
+# profile restore in cmd_update) exports its own: only these count as an explicit
+# capability change for the build-profile guard. launch.sh's own exports are
+# board/tooling plumbing and never appear in a build profile.
+OPERATOR_SBC_KEYS=" $(compgen -e | grep '^SBC_' | tr '\n' ' ')"
 POSITIONAL=()
 parse_common_flags "$@"
 
