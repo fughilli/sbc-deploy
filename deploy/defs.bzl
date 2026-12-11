@@ -168,6 +168,7 @@ def sbc_application(
         build_data = None,
         flake_srcs = None,
         detect_caps_cmd = None,
+        running_caps_cmd = None,
         attic_cache = None,
         attic_endpoint = None,
         secret_tool = None,
@@ -232,6 +233,16 @@ def sbc_application(
         target to report the capabilities the hardware physically has, as SBC_*
         KEY=VALUE lines (e.g. `lsusb | grep -q 0925:3881 && echo SBC_ANALYZER=1`).
         `.update` warns when this disagrees with the board's committed profile.
+      running_caps_cmd: optional shell command run ON the board by `.update` and
+        `.deploy_live` to infer the build-affecting SBC_* flags the RUNNING system
+        was built with, as KEY=VALUE lines in the same normalized form the
+        consumer's config records in /etc/sbc/build-profile. Only consulted when
+        the running system predates that record (a board deployed before the
+        consumer started recording it): `.update` then restores those flags
+        instead of silently dropping the ones the committed profile lacks, and
+        the pre-switch guard refuses an unrequested change. See "Build profile"
+        in deploy/scripts/sbc_deploy.sh. Written as plain shell: `$` is escaped
+        for Bazel's make-variable expansion here, so don't pre-double it.
       attic_cache: optional attic cache ref ("<server>:<cache>") to push a freshly
         realised closure to after a successful build (best-effort; never fails the
         build). Skipped for fully-cached runs only if the closure is already there.
@@ -359,14 +370,19 @@ def sbc_application(
     # The target bakes WHICH config to build (--nixos-attr, the mode axis); the
     # operator's --hostname stays free to set the machine identity, consistently
     # with the image modes.
-    _target("deploy_live", ["deploy"] + base + ["--nixos-attr", hostname])
+    # running_caps_cmd (both deploy_live and update) infers a pre-build-profile
+    # system's capability flags for the pre-switch guard / update's restore.
+    # The probe is shell, so `$` is everywhere in it: double it for Bazel's
+    # make-variable expansion of `args`, so callers write plain shell.
+    running_caps = ["--running-caps-cmd", _shquote(running_caps_cmd.replace("$", "$$"))] if running_caps_cmd else []
+    _target("deploy_live", ["deploy"] + base + ["--nixos-attr", hostname] + running_caps)
 
     # Mode 3b: the "just make this board current" deploy. Detects the board from
     # the hardware (right kernel closure, structurally), reads the committed
     # capability profile off the board, and reuses the board's identity — no
     # per-board flags, no way to select a mismatched closure. detect_caps_cmd, if
     # given, is the hybrid detect-warn probe (see the macro docstring).
-    update_argv = ["update"] + base + ["--nixos-attr", hostname]
+    update_argv = ["update"] + base + ["--nixos-attr", hostname] + running_caps
     if detect_caps_cmd:
         # Bazel Bourne-tokenizes `args`, so quote the probe (spaces + `| && ||`)
         # to keep it a single argument (else `-q` etc. leak as deploy flags).
