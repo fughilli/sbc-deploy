@@ -59,3 +59,27 @@ sbc_board(
     nixos_board = "nanopi-r6s",
     family = "rockchip",
 )
+
+# Radxa ROCK Pi 4A+ / 4B+ (RK3399 "OP1", on-board eMMC, microSD; board rev v1.7x)
+# and ROCK 4C+ (RK3399-T). Same `rockchip` family: mainline U-Boot with the open
+# RK3399 TF-A and U-Boot's own TPL (no rkbin DDR blob). The A+ and B+ share U-Boot and differ in the kernel
+# DTB (the B+ adds AP6256 WiFi/BT + PoE), so pick the one matching the board: a
+# B+ booted as an A+ just has no WiFi, but the deploy guard compares the model.
+# NB the RK3399 ROM boots eMMC before SD: an SD image boots only over blank eMMC.
+sbc_board(
+    name = "rock-pi-4a-plus",
+    nixos_board = "rock-pi-4a-plus",
+    family = "rockchip",
+)
+
+sbc_board(
+    name = "rock-pi-4b-plus",
+    nixos_board = "rock-pi-4b-plus",
+    family = "rockchip",
+)
+
+sbc_board(
+    name = "rock-4c-plus",
+    nixos_board = "rock-4c-plus",
+    family = "rockchip",
+)

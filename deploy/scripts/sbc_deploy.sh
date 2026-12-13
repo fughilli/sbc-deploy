@@ -936,6 +936,10 @@ board_from_model() {
     *"Raspberry Pi 3"*)      echo "raspberry-pi-3" ;;
     *"Raspberry Pi Zero 2"*) echo "raspberry-pi-02" ;;
     *"NanoPi R6S"*)          echo "nanopi-r6s" ;;
+    # Mainline DT models: "Radxa ROCK Pi 4A+", "Radxa ROCK Pi 4B+", "Radxa ROCK 4C+".
+    *"ROCK Pi 4A+"*)         echo "rock-pi-4a-plus" ;;
+    *"ROCK Pi 4B+"*)         echo "rock-pi-4b-plus" ;;
+    *"ROCK 4C+"*)            echo "rock-4c-plus" ;;
     *)                       echo "" ;;
   esac
 }
