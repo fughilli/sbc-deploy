@@ -131,6 +131,35 @@ bazel run //path:myboard.ssh -- -- systemctl status sbc-web   # run a remote com
 Anything after a `--` is forwarded verbatim to the underlying `nix build`
 (e.g. `-- -- --dry-run`, `--builder …`, or `--override-input` for local dev).
 
+### Capability flags survive `update` (the build profile)
+
+Consumers often toggle hardware capabilities with `SBC_*` env flags their flake
+reads at (impure) eval, e.g. `SBC_AP_DONGLE=1 bazel run …deploy_live`. To keep a
+board's flags across redeploys, have its config record them in the closure:
+
+```nix
+# KEY=VALUE lines, normalized so that exporting them reproduces the build.
+environment.etc."sbc/build-profile".text = ''
+  SBC_AP_DONGLE=${if apDongle then "1" else "0"}
+'';
+```
+
+Then, on every `deploy_live` / `update`:
+
+- **update restores** each flag from the operator's env, else the committed
+  `/var/lib/sbc/profile`, else the running system's `/etc/sbc/build-profile`.
+  For boards deployed before the record existed, the optional
+  `running_caps_cmd` attr infers the flags from the running config (same output
+  format); a flag adopted that way is reported with a loud warning. A committed
+  profile that contradicts the running system is refused (one of them is stale).
+- **a pre-switch guard** compares the new closure's record with the running
+  system's and refuses (nothing copied or activated) when a flag would change
+  and the operator did not export it. Flags only one side records are ignored.
+- **after the switch**, the record is merged into `/var/lib/sbc/profile`.
+
+`SBC_SKIP_PROFILE_CHECK=1` bypasses the refusals. Consumers that record nothing
+keep the old behaviour. Tests: `bazel test //deploy/tests:all`.
+
 ### Flashing the SD card
 
 Pass `--device` to write the built image to a card. The target handles both
