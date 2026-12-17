@@ -69,7 +69,8 @@
       #                               USB is built by mkInstallerIso / mkSbcProject.
       #   * "rockchip"              — a stock nixpkgs aarch64-linux system with
       #                               mainline U-Boot + extlinux and an SD image
-      #                               (modules/rockchip.nix); board = "nanopi-r6s".
+      #                               (modules/rockchip.nix); board = "nanopi-r6s",
+      #                               "rock-pi-4a-plus", "rock-pi-4b-plus", "rock-4c-plus".
       #   family       : "raspberrypi" | "x86_64" | "rockchip". Overridden by $SBC_BOARD_FAMILY
       #                  (the sbc_application `board` attr's family). On x86_64 the
       #                  `board`/`boardModules`/cross RPi seams are unused.
@@ -298,7 +299,7 @@
           # ---- Rockchip family (mainline U-Boot + kernel) --------------------
           # Stock nixpkgs aarch64-linux with rockchip.nix supplying the bootloader,
           # device tree and SD image layout for the named board. The board name is
-          # the Bazel board definition's (nanopi-r6s), not an nixos-raspberrypi one.
+          # the Bazel board definition's (nanopi-r6s, rock-pi-4a-plus, …), not an nixos-raspberrypi one.
           rockchipModules = [
             (modulesDir + "/rockchip.nix")
             { sbcRockchip.board = resolvedBoard; }

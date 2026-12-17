@@ -185,7 +185,8 @@ def sbc_application(
         nixos-raspberrypi board + optional submodules. Default
         `//deploy/boards:raspberry-pi-5`; predefined targets live in
         `@sbc_deploy//deploy/boards` (incl. `amd64-generic` for an x86_64 mini
-        PC and `nanopi-r6s` for the Rockchip RK3588S NanoPi R6S). Flows to `mkSbcSystem` via `$SBC_BOARD` / `$SBC_BOARD_MODULES` /
+        PC, `nanopi-r6s` for the Rockchip RK3588S NanoPi R6S, and
+        `rock-pi-4a-plus` / `rock-pi-4b-plus` / `rock-4c-plus` for the RK3399 Radxa boards). Flows to `mkSbcSystem` via `$SBC_BOARD` / `$SBC_BOARD_MODULES` /
         `$SBC_BOARD_FAMILY`, so the consumer's flake needn't hardcode a board.
         The family also selects which image targets are meaningful: `image_sd*`
         for raspberrypi and rockchip, `image_installer*` for x86_64.

@@ -15,7 +15,8 @@ import (e.g. `display-vc4`). The `rockchip` family instead names a board of
     sbc_application(name = "app", board = ":my-pi", flake = "nix", ...)
 
 Predefined boards live at
-`@sbc_deploy//deploy/boards:{raspberry-pi-5,-4,-3,-02,amd64-generic,nanopi-r6s}`.
+`@sbc_deploy//deploy/boards:{raspberry-pi-5,-4,-3,-02,amd64-generic,nanopi-r6s,rock-pi-4a-plus,
+rock-pi-4b-plus,rock-4c-plus}`.
 
 Mechanically, the rule writes a THREE-line file — board name, comma-joined module
 names, then the family — that the launcher (`launch.sh`) resolves from runfiles

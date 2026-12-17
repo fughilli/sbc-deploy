@@ -182,7 +182,7 @@ The write runs under `sudo` (you'll be prompted). Double-check the device — th
 overwrites the whole disk. On macOS the first build/flash pulls `zstd` from the
 cache (tiny).
 
-## Rockchip boards (NanoPi R6S)
+## Rockchip boards (NanoPi R6S, Radxa ROCK Pi 4)
 
 The **`rockchip`** family targets Rockchip RK3588-class boards with a stock
 nixpkgs kernel and mainline U-Boot (no vendor BSP). The first board is the
@@ -209,11 +209,32 @@ Notes:
   for this family.
 - The R6S has no video output, so the console is the debug UART: uart2 at
   1500000 baud on the 3-pin header.
-- rkbin's DDR init blob is redistributable but unfree; `rockchip.nix` allows
-  exactly that package.
+- Boot firmware that nixpkgs flags unfree-redistributable (RK3588: rkbin's DDR
+  blob; RK3399: TF-A) is allowed per board in `rockchip.nix`, nothing else.
 - Add another RK3588 board by extending `boards` in `nix/modules/rockchip.nix`
   (U-Boot defconfig, in-tree DTB, console) and adding an `sbc_board` target.
-- Status: the images evaluate; building and booting on hardware is the next step.
+- Status (R6S): the images evaluate; building and booting on hardware is the next step.
+
+### Radxa ROCK Pi 4A+ / 4B+ / ROCK 4C+ (RK3399)
+
+`@sbc_deploy//deploy/boards:rock-pi-4a-plus`, `:rock-pi-4b-plus` and
+`:rock-4c-plus`. RK3399 needs no rkbin: U-Boot does DDR init with its own TPL.
+Its TF-A is allowed as unfree-redistributable (nixpkgs flags its bundled PMU
+blob). The 4A+ and 4B+ share U-Boot (`rock-pi-4-rk3399`) and differ only in the
+kernel DTB: the B+ adds AP6256 WiFi/BT and a PoE header,
+so a board with no WiFi module fitted is an A+. The deploy guard reads the model
+("Radxa ROCK Pi 4A+", "Radxa ROCK Pi 4B+", "Radxa ROCK 4C+").
+
+Boot media: the RK3399 boot ROM tries SPI, then **eMMC, then SD**, so the SD
+image boots only while the on-board eMMC is blank. To install on eMMC, boot the SD
+card and `dd` the image onto `/dev/mmcblk*` (the eMMC), or write it over USB in
+maskrom mode with `rkdeveloptool` (the OTG port is the upper USB 3.0 Type-A port).
+Debug console: uart2 on GPIO header pins 8 (TX) / 10 (RX), 1500000 baud.
+
+Status: the ROCK Pi 4A+ (v1.73) is built and booted on hardware from microSD over
+a blank eMMC: mainline U-Boot 2025.01, kernel 6.12, DT model "Radxa ROCK Pi 4A+",
+Ethernet, USB 3, eMMC and the DesignWare watchdog all up. The 4B+ and 4C+ build
+the same way but are untested on hardware.
 
 ## amd64 mini PCs (x86_64)
 
