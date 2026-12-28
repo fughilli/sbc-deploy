@@ -329,6 +329,11 @@ The deploy flow owns one ed25519 key pair (see `keys` above):
   first boot — passwordless.
 - **private half** → stays on the operator's machine, used by `deploy_live`.
 
+A board can have a key pair of its own: `secrets/deploy_key.<host>` and `.pub`, where
+`<host>` is the name you deploy to without its domain. `deploy`, `update`, `ssh` and
+`seed_tailscale` then use it for that board, and a deploy makes it the only key the
+board's config trusts. Let the board accept the new key before you put the files there.
+
 Keys live in a gitignored `secrets/` dir alongside your flake (override with
 `SBC_DEPLOY_KEY_DIR`). The private key is **never** committed and never enters
 the Nix store (it lives outside the flake root; only the public half is read).

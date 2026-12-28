@@ -16,3 +16,10 @@ sh_test(
     args = ["$(rootpath //deploy:scripts/sbc_deploy.sh)"],
     data = ["//deploy:scripts/sbc_deploy.sh"],
 )
+
+sh_test(
+    name = "host_key_test",
+    srcs = ["host_key_test.sh"],
+    args = ["$(rootpath //deploy:scripts/sbc_deploy.sh)"],
+    data = ["//deploy:scripts/sbc_deploy.sh"],
+)

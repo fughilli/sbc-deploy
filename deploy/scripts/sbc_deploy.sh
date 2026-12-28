@@ -539,8 +539,18 @@ _secret_tmpdir_cleanup() {
 # neither trap clobbers the other (bash keeps only the last-set EXIT trap).
 _sbc_on_exit() { stop_managed_builder; _secret_tmpdir_cleanup; }
 
+# key_paths [host]: a board with a key of its own (secrets/deploy_key.<host>, <host>
+# without its domain) is reached with that one, and a deploy makes it the only key the
+# board's config trusts. Every other board uses the shared secrets/deploy_key.
 key_paths() {
   SECRETS="$(secrets_dir)"
+  local host="${1:-}" own
+  own="$SECRETS/deploy_key.${host%%.*}"
+  if [[ -n "$host" && -f "$own" ]]; then
+    PRIV="$own"; PUB="$own.pub"
+    [[ -f "$PUB" ]] || die "$PRIV has no public half ($PUB)"
+    return 0
+  fi
   PRIV="$SECRETS/deploy_key"
   PUB="$SECRETS/deploy_key.pub"
   # If a client secret tool is bound and no local deploy key exists, fetch it on
@@ -927,7 +937,7 @@ cmd_deploy() {
   # Which config to build (the variant, baked by the target); NOT the identity —
   # that's $SBC_HOSTNAME_OVERRIDE from --hostname, applied above for all modes.
   attr="${NIXOS_ATTR:-$PROJECT}"
-  key_paths
+  key_paths "$DEPLOY_HOST"
   target="${DEPLOY_USER}@${DEPLOY_HOST}"
   local ssh_opts
   if [[ "$TAILSCALE_SSH" == 1 ]]; then
@@ -1179,7 +1189,7 @@ cmd_update() {
   DEPLOY_HOST="${POSITIONAL[0]:-}"
   [[ -n "$DEPLOY_HOST" ]] || { echo "usage: update <host-or-ip> [--user root]" >&2; exit 2; }
   command -v ssh >/dev/null 2>&1 || die "'ssh' not found."
-  key_paths
+  key_paths "$DEPLOY_HOST"
   [[ -f "$PRIV" ]] || die "deploy key not found at $PRIV. Generate it with the .keys target (keys init)."
   chmod 600 "$PRIV" 2>/dev/null || true
   local target="${DEPLOY_USER}@${DEPLOY_HOST}"
@@ -1274,7 +1284,7 @@ cmd_update() {
 # ---------------------------------------------------------------------------
 cmd_ssh() {
   command -v ssh >/dev/null 2>&1 || die "'ssh' not found."
-  key_paths
+  key_paths "${POSITIONAL[0]:-${HOSTNAME_ATTR:-${NIXOS_ATTR:-$PROJECT}}}"
   [[ -f "$PRIV" ]] || die "deploy private key not found at $PRIV. Generate it with the .keys target (keys init) and image/deploy the board first."
   chmod 600 "$PRIV" 2>/dev/null || true
 
@@ -1303,7 +1313,7 @@ cmd_ssh() {
 # ---------------------------------------------------------------------------
 cmd_seed_tailscale() {
   command -v ssh >/dev/null 2>&1 || die "'ssh' not found."
-  key_paths
+  key_paths "${POSITIONAL[0]:-${HOSTNAME_ATTR:-${NIXOS_ATTR:-$PROJECT}}}"
   [[ -f "$PRIV" ]] || die "deploy private key not found at $PRIV. Generate it with the .keys target (keys init) and image/deploy the board first."
   chmod 600 "$PRIV" 2>/dev/null || true
 
